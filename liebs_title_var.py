@@ -35,21 +35,23 @@ class LiebsTitleVar():
     CATEGORY = "notify"
     OUTPUT_NODE = True
 
+    @staticmethod
     def IS_CHANGED(name, value, regex, title_tab_id):
         return float("NaN")
 
     def match_vars(self, name, value, regex):
         try:
-            names = name.split(",")
-            match = re.search(regex, value)
+            names = [n.strip() for n in name.split(",")]
+            match = re.search(regex, str(value))
             var_dict = {}
-            if match is not None:            
+            if match is not None:
                 groups = match.groups()
                 print("LiebsTitleVar: match_vars: matched")
                 print("LiebsTitleVar: names", names)
-                print("LiebsTitleVar: groups", groups)                
-                for i in range(min(len(groups),len(name))):                
-                    var_dict[names[i]] = groups[i]
+                print("LiebsTitleVar: groups", groups)
+                for i in range(min(len(groups), len(names))):
+                    if names[i]:
+                        var_dict[names[i]] = groups[i]
             else:
                 print("LiebsTitleVar: match_vars: no match")
                 print("LiebsTitleVar: pattern", regex)

@@ -4,6 +4,9 @@ import { api } from '../../scripts/api.js';
 const originalQueuePrompt = api.queuePrompt;
 const promptToPlaceholderMap = [];
 var lastRunningPrompt = null;
+// Variables from the most recently completed prompt. They are kept so the
+// title retains its last rendered values instead of reverting to (no value).
+var lastCompletedVars = null;
 
 /**
  * Generate a unique identifier using current millis and random.
@@ -23,17 +26,40 @@ if (titleTabId) {
 }
 
 /**
+ * Force all LiebsTitleVar nodes in the graph to carry the current session's
+ * title tab id. The graph file may contain a stale tab id (e.g. saved by a
+ * different session or an earlier run), so the value is refreshed every time
+ * the prompt is queued rather than trusted from the serialized graph.
+ */
+function syncTabIdWidgets() {
+    if (!app.graph) return;
+    for (const node of app.graph.nodes ?? []) {
+        if (node.comfyClass !== 'LiebsTitleVar' && node.type !== 'LiebsTitleVar') continue;
+        for (const widget of node.widgets ?? []) {
+            if (widget.name === 'title_tab_id') {
+                widget.value = titleTabId;
+            }
+        }
+    }
+}
+
+/**
  * Intercept prompt submissions and record the placeholder and variable associated with the prompt ID.
  */
 api.queuePrompt = async function(graph, ...args) {
-    const placeholder = app.graph.extra.liebsTabTitleFormat;
+    // The graph may still carry a stale tab id from a serialized file — always use the live one.
+    syncTabIdWidgets();
+
+    const placeholder = app.graph.extra.liebsTabTitleFormat ?? '%title%';
 
     return originalQueuePrompt.apply(this, [graph, ...args]).then(data => {
-        promptToPlaceholderMap.push({
-            promptId: data.prompt_id,
-            placeholder,
-            variables: {}
-        });
+        if (data && data.prompt_id) {
+            promptToPlaceholderMap.push({
+                promptId: data.prompt_id,
+                placeholder,
+                variables: {}
+            });
+        }
         return data;
     });
 };
@@ -44,29 +70,25 @@ api.queuePrompt = async function(graph, ...args) {
 api.addEventListener("execution_start", (event) => {
     lastRunningPrompt = event.detail.prompt_id;
 });
-function deletePromptFromPlaceholderMap(promptId) {
+function finalizePrompt(promptId) {
     const index = promptToPlaceholderMap.findIndex(v => v.promptId === promptId);
     if (index >= 0) {
-        promptToPlaceholderMap.splice(index, 1);
+        const [data] = promptToPlaceholderMap.splice(index, 1);
+        // Keep the last rendered values — the title should not lose them after completion.
+        lastCompletedVars = data.variables;
+    }
+    if (lastRunningPrompt === promptId) {
+        lastRunningPrompt = null;
     }
 }
 api.addEventListener("execution_error", (event) => {
-    deletePromptFromPlaceholderMap(event.detail.prompt_id);
-    if (lastRunningPrompt === event.detail.prompt_id) {                
-        lastRunningPrompt = null;
-    }
+    finalizePrompt(event.detail.prompt_id);
 });
 api.addEventListener("execution_interrupted", (event) => {
-    deletePromptFromPlaceholderMap(event.detail.prompt_id);
-    if (lastRunningPrompt === event.detail.prompt_id) {
-        lastRunningPrompt = null;
-    }    
+    finalizePrompt(event.detail.prompt_id);
 });
 api.addEventListener("execution_success", (event) => {
-    deletePromptFromPlaceholderMap(event.detail.prompt_id);
-    if (lastRunningPrompt === event.detail.prompt_id) {
-        lastRunningPrompt = null;
-    }    
+    finalizePrompt(event.detail.prompt_id);
 });
 
 // Monitors the document title for changes.
@@ -85,12 +107,18 @@ var lastTitle = null;
 function watchDocumentTitle(enabled) {
     if (enabled && !observing) {
         observing = true;
-        const options =  { 
-            subtree: true, 
-            characterData: true, 
-            childList: true 
+        const options =  {
+            subtree: true,
+            characterData: true,
+            childList: true
         };
-        observer.observe(document.querySelector('head > title'), options);
+        const titleElement = document.querySelector('head > title');
+        if (!titleElement) {
+            console.warn('LiebsTitle: <title> element not found; title updates will not be observed.');
+            observing = false;
+            return;
+        }
+        observer.observe(titleElement, options);
     } else
     if (!enabled && observing) {
         observing = false;
@@ -115,20 +143,53 @@ function doPlaceholderTitleUpdate(title) {
           placeholder = promptData
                 ? promptData.placeholder
                 : app.graph.extra.liebsTabTitleFormat,
-          variables = promptData 
-                ? promptData.variables 
-                : app.graph.extra.liebsTabTitleVars;
+          // While a prompt runs, its own variables take precedence; any variables from the
+          // most recently completed prompt are kept so the title retains its last rendered values.
+          variables = promptData
+                ? { ...lastCompletedVars, ...promptData.variables }
+                : lastCompletedVars;
 
-    // Replace all variables in the format string.
-    lastTitle = placeholder.replaceAll('%title%', title);
-    for (const name in variables) {
-        lastTitle = lastTitle.replaceAll(`%${name}%`, variables[name]);
+    lastTitle = buildTitle(placeholder ?? '%title%', variables, title);
+    document.title = lastTitle;
+}
+
+/**
+ * Apply the (graph or prompt-specific) format string to the raw title.
+ *
+ * Variables are substituted in the format *before* the raw title is inserted, so
+ * that any %-tokens inside the real title can never be re-interpreted as placeholders,
+ * and the built-in %title% token stays protected from unknown-variable cleanup.
+ */
+function buildTitle(placeholder, variables, title) {
+    if (typeof placeholder !== 'string' || placeholder.length === 0) {
+        placeholder = '%title%';
     }
 
-    // Replace all unknown variables with (no value).
-    lastTitle = lastTitle.replace(/%[a-z0-9_]+%/ig, '(no value)');
+    // Case-insensitive lookup so a variable named e.g. "Color" matches a %color% token.
+    const lookup = new Map();
+    if (variables) {
+        for (const key of Object.keys(variables)) {
+            lookup.set(String(key).toLowerCase(), variables[key]);
+        }
+    }
 
-    document.title = lastTitle;
+    // Insert known per-run variables first (exact-name match, case-insensitive).
+    placeholder = placeholder.replace(/%([a-z0-9_]+)%/ig, (token, name) => {
+        const normalized = name.toLowerCase();
+        if (normalized === 'title') return token; // built-in token — kept for the final step
+        if (lookup.has(normalized)) return String(lookup.get(normalized));
+        return token; // unknown token — replaced with (no value) below
+    });
+
+    // Any remaining unknown %token% is replaced with (no value).
+    placeholder = placeholder.replace(/%([a-z0-9_]+)%/ig, (token, name) => {
+        return name.toLowerCase() === 'title' ? token : '(no value)';
+    });
+
+    // Insert the raw title LAST — its contents are never re-scanned.
+    placeholder = placeholder.replaceAll('%title%', title);
+
+    return placeholder;
 }
 
 // Set the new document title format.
@@ -214,9 +275,19 @@ app.registerExtension({
         }
     },
     afterConfigureGraph() {
+        // The graph may be freshly loaded — refresh hidden tab id widgets so stale values
+        // from the serialized graph can never be sent to the server.
+        syncTabIdWidgets();
+
+        // Start with a clean slate for the newly loaded graph: no variables from
+        // a previous graph should linger in the title.
+        lastCompletedVars = null;
+
+        // Start watching the title before re-applying our format.
+        watchDocumentTitle(true);
+
         // Set the document title on first load of the graph.
         onDocumentTitleChanged(realTitle);
-        watchDocumentTitle(true);
     }
 });
 
